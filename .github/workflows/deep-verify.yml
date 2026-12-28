@@ -1,0 +1,172 @@
+# Deep verification harness.
+#
+# Runs the full verification matrix of the UETians Zone platform (a private
+# repository) on demand, on schedule, and on every change to this harness.
+#
+# NON-DISCLOSURE CONTRACT (read before editing):
+#   - The private repository is identified ONLY by the TARGET_REPO secret and
+#     is cloned with `git clone --quiet ... 2>/dev/null`; no clone errors,
+#     URLs, or paths may ever be printed.
+#   - Test tools are run with console results suppressed; results are parsed
+#     from machine-readable logs and ONLY test identifiers and outcome counts
+#     are printed. PHPUnit failure diffs and stack traces contain source code
+#     and must never reach the public log.
+#   - No artifacts are uploaded: artifacts of a public repo are world-readable
+#     and JUnit XML embeds failure messages with source context.
+#   - Commands are never traced (no `set -x`); secrets stay masked by GitHub.
+
+name: deep-verify
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Private repository ref to verify (default: main)'
+        required: false
+        default: 'main'
+
+concurrency:
+  group: deep-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  matrix-suite:
+    name: suite (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "php8.3-pgsql17", php: "8.3", db: pgsql }
+          - { label: "php8.4-pgsql17", php: "8.4", db: pgsql }
+          - { label: "php8.3-sqlite",  php: "8.3", db: sqlite }
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17-trixie
+        env:
+          POSTGRES_DB: uetians_zone
+          POSTGRES_USER: uetians_zone
+          POSTGRES_PASSWORD: local_verify_only
+        ports: ['54329:5432']
+        options: >-
+          --health-cmd "pg_isready -U uetians_zone"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DB_CONNECTION: ${{ matrix.db }}
+      DB_HOST: 127.0.0.1
+      DB_PORT: 54329
+      DB_DATABASE: uetians_zone
+      DB_USERNAME: uetians_zone
+      DB_PASSWORD: local_verify_only
+      DB_SCHEMA: public
+      DB_SSLMODE: disable
+      FILE_SCANNER_DRIVER: null
+      BCRYPT_ROUNDS: 4
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      MAIL_MAILER: array
+      QUEUE_CONNECTION: sync
+    steps:
+      - name: Prepare PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      - name: Fetch target (no source in logs)
+        env:
+          GIT_URL: 'https://x-access-token:${{ secrets.REPO_TOKEN }}@github.com/${{ secrets.TARGET_REPO }}.git'
+          REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'main' }}
+        run: |
+          git clone --quiet --depth 1 --branch "$REF" "$GIT_URL" repo 2>/dev/null \
+            || { echo '::error::target fetch failed (check REPO_TOKEN / TARGET_REPO / ref)'; exit 1; }
+          echo "cloned: $(git -C repo rev-parse --short HEAD)"
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --quiet --working-dir repo
+
+      - name: Prepare environment
+        run: |
+          cd repo
+          cp .env.example .env 2>/dev/null || true
+          php artisan key:generate --force >/dev/null 2>&1
+
+      - name: Migrate (output suppressed)
+        run: |
+          cd repo
+          if [ "$DB_CONNECTION" = "pgsql" ]; then
+            php artisan migrate:fresh --force --no-ansi >/dev/null 2>&1 \
+              || { echo '::error::migration failed (see private repo CI for detail)'; exit 1; }
+            echo 'migrations: OK'
+          else
+            echo 'migrations: deferred to test runner (sqlite in-memory)'
+          fi
+
+      - name: Run suite (parsed summary only)
+        run: |
+          cd repo
+          set +e
+          vendor/bin/phpunit --no-progress --no-results --log-junit ../results.xml \
+            > /dev/null 2>&1
+          code=$?
+          set -e
+          python3 ../parse_results.py ../results.xml "$code"
+          exit $code
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf repo results.xml
+
+  static-quality:
+    name: static (pint + audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          coverage: none
+
+      - name: Fetch target (no source in logs)
+        env:
+          GIT_URL: 'https://x-access-token:${{ secrets.REPO_TOKEN }}@github.com/${{ secrets.TARGET_REPO }}.git'
+          REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'main' }}
+        run: |
+          git clone --quiet --depth 1 --branch "$REF" "$GIT_URL" repo 2>/dev/null \
+            || { echo '::error::target fetch failed'; exit 1; }
+          echo "cloned: $(git -C repo rev-parse --short HEAD)"
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --quiet --working-dir repo
+
+      - name: Formatting gate (summary only)
+        run: |
+          cd repo
+          set +e
+          vendor/bin/pint --test > ../pint.out 2>&1
+          code=$?
+          set -e
+          tail -n 2 ../pint.out | sed 's/^/pint: /'
+          rm -f ../pint.out
+          exit $code
+
+      - name: Dependency advisory gate
+        run: |
+          cd repo
+          if composer audit --locked > /dev/null 2>&1; then
+            echo 'composer audit: no advisories'
+          else
+            echo '::error::composer audit reported advisories (details on the private repo)'
+            exit 1
+          fi
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf repo
