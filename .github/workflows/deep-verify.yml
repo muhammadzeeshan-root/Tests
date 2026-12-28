@@ -74,6 +74,9 @@ jobs:
       MAIL_MAILER: array
       QUEUE_CONNECTION: sync
     steps:
+      - name: Check out this harness (public)
+        uses: actions/checkout@v4
+
       - name: Prepare PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -113,11 +116,11 @@ jobs:
         run: |
           cd repo
           set +e
-          vendor/bin/phpunit --no-progress --no-results --log-junit ../results.xml \
+          vendor/bin/phpunit --no-progress --no-results --log-junit "$GITHUB_WORKSPACE/results.xml" \
             > /dev/null 2>&1
           code=$?
           set -e
-          python3 ../parse_results.py ../results.xml "$code"
+          python3 "$GITHUB_WORKSPACE/parse_results.py" "$GITHUB_WORKSPACE/results.xml" "$code"
           exit $code
 
       - name: Clean workspace
@@ -128,6 +131,9 @@ jobs:
     name: static (pint + audit)
     runs-on: ubuntu-latest
     steps:
+      - name: Check out this harness (public)
+        uses: actions/checkout@v4
+
       - name: Prepare PHP
         uses: shivammathur/setup-php@v2
         with:
